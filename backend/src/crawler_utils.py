@@ -3,7 +3,7 @@
 This module provides high-level helpers to:
 - Retrieve chapter URLs and the corresponding number of pages.
 - Normalize chapter URLs depending on manga type (e.g., Manga, Manhwa).
-- Extract the manga type from embedded script data.
+- Extract the manga type from the series page.
 - Fetch download links for individual chapter pages.
 - Collect cleaned download links for multiple chapters.
 
@@ -25,7 +25,6 @@ from bs4 import BeautifulSoup
 from .config import (
     FIRST_PAGE_SUFFIX_REGEX,
     MANGA_LIKE,
-    MANGA_TYPE_REGEX,
     MAX_RETRIES,
     TIMEOUT,
     WAIT_TIME_RETRIES,
@@ -40,13 +39,11 @@ async def fetch_chapter_data(chapter_url: str, session: ClientSession) -> tuple:
             async with session.get(chapter_url, timeout=TIMEOUT) as response:
                 soup = BeautifulSoup(await response.text(), "html.parser")
                 validated_soup = await check_real_page(soup, session, TIMEOUT)
-                page_item = validated_soup.find(
-                    "select", {"class": "page custom-select"},
-                )
-                if page_item:
-                    option_text = page_item.find("option").get_text()
-                    num_pages = option_text.rstrip("/").split("/")[-1]
-                    return chapter_url, num_pages  # Page count found
+                # All pages are rendered in a single HTML document:
+                # <img class="reader-page" data-reader-image src=".../N.jpg">
+                page_items = validated_soup.select("img.reader-page[src]")
+                if page_items:
+                    return chapter_url, str(len(page_items))  # Page count found
 
         except (aiohttp.ClientError, asyncio.TimeoutError):
             pass
@@ -65,14 +62,13 @@ async def get_chapter_urls_and_pages(
     session: ClientSession,
 ) -> tuple:
     """Extract chapter URLs and the corresponding number of pages."""
-    chapter_items = soup.find_all("a", {"class": "chap", "title": True})
+    # Chapter links on the series page: <a class="ch" href=".../read/<id>">
+    chapter_items = soup.select("a.ch[href*='/read/']")
     tasks = []
 
-    # Create a list of tasks only for chapters that contain the match
     for chapter_item in chapter_items:
         chapter_url = chapter_item["href"]
-        if "/read/" in chapter_url:
-            tasks.append(fetch_chapter_data(chapter_url, session))
+        tasks.append(fetch_chapter_data(chapter_url, session))
 
     results = await asyncio.gather(*tasks)
 
@@ -85,7 +81,7 @@ async def get_chapter_urls_and_pages(
             chapter_urls.append(result[0])
             pages_per_chapter.append(result[1])
 
-    # Return chapter URLs and pages, both in reverse order
+    # The page lists chapters from newest to oldest: reverse them
     return chapter_urls[::-1], pages_per_chapter[::-1]
 
 
@@ -131,11 +127,12 @@ async def fetch_download_link(
             async with session.get(url_to_fetch, timeout=TIMEOUT) as response:
                 soup = BeautifulSoup(await response.text(), "html.parser")
                 validated_soup = await check_real_page(soup, session, TIMEOUT)
-                img_items = validated_soup.find_all("img", {"class": "img-fluid"})
+                img_items = validated_soup.select("img.reader-page[src]")
 
-                # Download link found
+                # Download link found: take the FIRST page (".../1.jpg"), since
+                # the suffix regex in extract_download_links expects "1.<ext>".
                 if img_items:
-                    return img_items[-1]["src"]
+                    return img_items[0]["src"]
 
         except (aiohttp.ClientError, asyncio.TimeoutError):
             pass
@@ -175,22 +172,12 @@ async def extract_download_links(
 
 
 def extract_manga_type(soup: BeautifulSoup, manga_slug: str) -> str | None:
-    """Extract the type of manga (e.g., "Manga") from the page's script content."""
-    script_items = soup.find_all("script")
-    script_text = script_items[-1].get_text()
-
-    # Build the regex pattern to find the manga data based on its slug
-    manga_slug_pattern = rf'"slug":"{manga_slug}".*?"typeT":\s*"[^"]*"'
-    slug_match = re.search(manga_slug_pattern, script_text)
-
-    # If the manga_slug is found, extract the part containing the typeT
-    if slug_match:
-        manga_slug_text = slug_match.group(0)
-        type_match = re.search(MANGA_TYPE_REGEX, manga_slug_text)
-
-        # Return the manga type if found, otherwise return None
-        if type_match:
-            return type_match.group(1)
+    """Extract the type of manga (e.g., "Manga") from the 'Tipo:' field of the page."""
+    for dt in soup.find_all("dt"):
+        if dt.get_text(strip=True).rstrip(":").lower() == "tipo":
+            dd = dt.find_next_sibling("dd")
+            if dd:
+                return dd.get_text(strip=True)
 
     return None
 
@@ -201,53 +188,44 @@ def extract_volume_number(name: str) -> int:
     return int(match.group()) if match else 0
 
 
+def extract_chapter_number(title: str) -> float:
+    """Extract the chapter number from a title like 'Monster Capitolo 162 Scan ITA'."""
+    match = re.search(r"(?:capitolo|chapter)\s*(\d+(?:\.\d+)?)", title, re.IGNORECASE)
+    return float(match.group(1)) if match else 0.0
+
+
 def extract_volume_info(soup: BeautifulSoup) -> list[dict]:
     """Extract the volume list and relative list of chapter URLs.
 
-    If a page doesn't contain volumes, it'll retrieve a volume with all chapters.
+    If a page doesn't contain volumes, it returns an empty list.
     Output:
         [
             {"name": "Volume 1", "chapters": [{"title": ..., "url": ...}, ...]},
             ...
         ]
     """
-    volumes = []
-    volume_elements = soup.find_all("div", {"class": "volume-element"})
+    volume_elements = soup.select("div.volume")
 
-    if volume_elements:
-        for vol in volume_elements:
-            # Volume name
-            name_tag = vol.find("p", {"class": "volume-name"})
-            volume_name = name_tag.get_text(strip=True) if name_tag else "Volume"
-
-            # Volume chapters
-            chapters = []
-            chapters_container = vol.find("div", {"class": "volume-chapters"})
-
-            if chapters_container:
-                chapter_divs = chapters_container.find_all("div", {"class": "chapter"})
-
-                for chap in chapter_divs:
-                    a_tag = chap.find("a", {"class": "chap"}, title=True)
-                    if a_tag:
-                        chapters.append(
-                            {
-                                "title": a_tag["title"],
-                                "url": a_tag["href"],
-                            },
-                        )
-
-            if chapters:
-                volumes.append(
-                    {
-                        "name": volume_name,
-                        "chapters": sorted(chapters, key=lambda chap: chap["title"]),
-                    },
-                )
-    else:
+    if not volume_elements:
         # No available volumes
         logging.error("The selected link doesn't have available volumes.")
         return []
+
+    volumes = []
+    for vol in volume_elements:
+        # Volume name
+        name_tag = vol.select_one(".volume-name")
+        volume_name = name_tag.get_text(strip=True) if name_tag else "Volume"
+
+        # Volume chapters
+        chapters = [
+            {"title": a["title"], "url": a["href"]}
+            for a in vol.select("ul.volume-chapters a.ch[href*='/read/']")
+        ]
+
+        if chapters:
+            chapters.sort(key=lambda chap: extract_chapter_number(chap["title"]))
+            volumes.append({"name": volume_name, "chapters": chapters})
 
     # Return sorted volumes by number
     volumes.sort(key=lambda v: extract_volume_number(v["name"]))
